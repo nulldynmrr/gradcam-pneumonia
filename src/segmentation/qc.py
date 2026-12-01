@@ -468,6 +468,30 @@ def summarize_full_r_paru(
         else (False, float("nan"))
     )
 
+    # Pemeriksaan |delta r_paru| > 0.05 secara terpisah per sumber (Metodologi.tex §3.2.2)
+    delta_by_source: Dict[str, Dict[str, Any]] = {}
+    for src_name, src_df in df.groupby("source"):
+        s_norm = float(src_df[src_df["label"] == "Normal"]["r_paru_224"].mean())
+        s_pneu = float(src_df[src_df["label"] == "Pneumonia"]["r_paru_224"].mean())
+        s_trig, s_delta = check_class_lung_ratio_diff(s_norm, s_pneu, threshold=r_paru_diff_thr)
+        src_test = src_df[src_df["split"] == "test"]
+        if not src_test.empty and (src_test["label"] == "Normal").any() and (src_test["label"] == "Pneumonia").any():
+            st_norm = float(src_test[src_test["label"] == "Normal"]["r_paru_224"].mean())
+            st_pneu = float(src_test[src_test["label"] == "Pneumonia"]["r_paru_224"].mean())
+            st_trig, st_delta = check_class_lung_ratio_diff(st_norm, st_pneu, threshold=r_paru_diff_thr)
+        else:
+            st_trig, st_delta = False, float("nan")
+        delta_by_source[str(src_name)] = {
+            "mean_r_paru_normal_all": s_norm,
+            "mean_r_paru_pneumonia_all": s_pneu,
+            "delta_r_paru_all": s_delta,
+            "triggers_acr_norm_all": s_trig,
+            "delta_r_paru_test": st_delta,
+            "triggers_acr_norm_test": st_trig,
+        }
+
+    triggers_any_source = any(v["triggers_acr_norm_all"] or v["triggers_acr_norm_test"] for v in delta_by_source.values())
+
     return {
         "n_total": int(len(df)),
         "mean_r_paru_normal_all": mean_norm_all,
@@ -478,6 +502,8 @@ def summarize_full_r_paru(
         "mean_r_paru_pneumonia_test": mean_pneu_test,
         "delta_r_paru_test": delta_test,
         "triggers_acr_norm_test": triggers_test,
+        "delta_r_paru_by_source": delta_by_source,
+        "triggers_acr_norm_any_source": triggers_any_source,
         "total_extreme_failures": int(df["extreme_failure"].sum()),
         "test_extreme_failures": int(test_df["extreme_failure"].sum()) if not test_df.empty else 0,
         "total_lr_imbalances": int(df["lr_imbalance_flag"].sum()),
@@ -494,8 +520,9 @@ def build_failed_qc_table(
     dsc_min: float = 0.85,
     iou_min: float = 0.75,
     r_paru_extreme_thr: float = 0.05,
+    lr_balance_min_ratio: float = 0.30,
 ) -> pd.DataFrame:
-    """Gabungkan daftar sampel yang gagal kriteria QC (RSUA & Kermany) beserta alasannya."""
+    """Gabungkan daftar sampel yang gagal kriteria QC (RSUA, Kermany, & RSNA) beserta alasannya."""
     rows: List[Dict[str, Any]] = []
 
     if not rsua_details_df.empty:
@@ -524,17 +551,28 @@ def build_failed_qc_table(
             })
 
     if not kermany_meta_df.empty:
-        kerm_fail = kermany_meta_df[kermany_meta_df["r_paru_224"] < r_paru_extreme_thr]
-        for _, r in kerm_fail.iterrows():
+        has_lr_flag = "lr_imbalance_flag" in kermany_meta_df.columns
+        extreme_mask = kermany_meta_df["r_paru_224"] < r_paru_extreme_thr
+        lr_mask = kermany_meta_df["lr_imbalance_flag"].astype(bool) if has_lr_flag else pd.Series(False, index=kermany_meta_df.index)
+        meta_fail = kermany_meta_df[extreme_mask | lr_mask]
+        for _, r in meta_fail.iterrows():
+            reasons = []
+            if float(r["r_paru_224"]) < r_paru_extreme_thr:
+                reasons.append(f"r_paru_224={float(r['r_paru_224']):.4f} < {r_paru_extreme_thr}")
+            if has_lr_flag and bool(r["lr_imbalance_flag"]):
+                lr_val = r.get("lr_ratio", np.nan)
+                reasons.append(f"r_LR={float(lr_val):.4f} < {lr_balance_min_ratio}" if pd.notna(lr_val) else f"r_LR < {lr_balance_min_ratio}")
+            src_raw = str(r.get("source", "kermany")).strip()
+            ds_label = "RSNA" if src_raw.lower() == "rsna" else ("Kermany" if src_raw.lower() == "kermany" else src_raw)
             rows.append({
-                "dataset": "Kermany",
+                "dataset": ds_label,
                 "split": r.get("split", ""),
                 "sample_id": r["image_id"],
                 "label": r["label"],
                 "dice": np.nan,
                 "iou": np.nan,
                 "r_paru": round(float(r["r_paru_224"]), 4),
-                "alasan_gagal": f"Kegagalan deteksi ekstrem: r_paru_224={r['r_paru_224']:.4f} < {r_paru_extreme_thr}",
+                "alasan_gagal": "; ".join(reasons),
             })
 
     cols = ["dataset", "split", "sample_id", "label", "dice", "iou", "r_paru", "alasan_gagal"]

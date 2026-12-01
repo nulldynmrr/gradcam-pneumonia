@@ -228,7 +228,6 @@ def ensure_harmonized_images_for_split(
     """
     from concurrent.futures import ThreadPoolExecutor
     from tqdm.auto import tqdm
-    from src.data.rsna_loader import convert_dicom_to_lossless_png
 
     harmonized_dir = Path(harmonized_dir)
     harmonized_dir.mkdir(parents=True, exist_ok=True)
@@ -247,6 +246,8 @@ def ensure_harmonized_images_for_split(
                 kerm_lookup[p.stem] = p
 
     dcm_dir = Path(rsna_root) / "stage_2_train_images"
+    if not dcm_dir.exists() and (Path(rsna_root) / "images").exists():
+        dcm_dir = Path(rsna_root) / "images"
 
     def _convert_one(row: pd.Series) -> None:
         dst = harmonized_dir / str(row["rel_path"])
@@ -255,10 +256,15 @@ def ensure_harmonized_images_for_split(
         src_name = str(row.get("source", "kermany")).lower()
         if src_name == "rsna":
             pid = str(row["patient_id"])
-            dcm_path = dcm_dir / f"{pid}.dcm"
-            if not dcm_path.exists():
-                raise FileNotFoundError(f"Berkas DICOM RSNA tidak ditemukan: {dcm_path}")
-            convert_dicom_to_lossless_png(dcm_path, dst)
+            rsna_path: Optional[Path] = None
+            for ext in (".dcm", ".png", ".jpg", ".jpeg"):
+                cand = dcm_dir / f"{pid}{ext}"
+                if cand.exists():
+                    rsna_path = cand
+                    break
+            if rsna_path is None:
+                raise FileNotFoundError(f"Berkas citra RSNA tidak ditemukan untuk patient_id={pid} di {dcm_dir}")
+            harmonize_image_to_lossless_png(rsna_path, dst)
         else:
             img_id = str(row["image_id"])
             src_path = kerm_lookup.get(img_id)

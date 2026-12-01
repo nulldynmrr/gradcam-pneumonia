@@ -66,8 +66,9 @@ def run_full_lung_mask_cache(
     verify_split_checksum: bool = True,
     max_samples: int | None = None,
     show_progress: bool = True,
+    checkpoint_every: int = 500,
 ) -> pd.DataFrame:
-    """Jalankan inferensi U-Net beku & resize 224x224 secara resumable untuk seluruh citra.
+    """Jalankan inferensi model segmentasi beku (HybridGNet/U-Net) & resize 224x224 secara resumable.
 
     Catatan parameter `kermany_root`: dipertahankan namanya demi kompatibilitas mundur, namun dapat
     diisi direktori akar mana pun yang menjadi basis `rel_path` (misal `data/interim/harmonized_png/`
@@ -94,10 +95,12 @@ def run_full_lung_mask_cache(
 
     target_hw = (cache_cfg.image_size, cache_cfg.image_size)
     records: List[Dict[str, Any]] = []
+    newly_processed = 0
 
+    model_tag = "HybridGNet" if getattr(unet_model, "is_hybridgnet", False) else "U-Net"
     iterator = split_df.iterrows()
     if show_progress:
-        iterator = tqdm(iterator, total=len(split_df), desc="Caching I_224 & M_224 (U-Net)")
+        iterator = tqdm(iterator, total=len(split_df), desc=f"Caching I_224 & M_224 ({model_tag})")
 
     for _, row in iterator:
         image_id = str(row["image_id"])
@@ -160,6 +163,12 @@ def run_full_lung_mask_cache(
             "mask_224_path": f"masks_224/{image_id}.npy",
         }
         records.append(rec)
+        existing_meta[image_id] = rec
+        newly_processed += 1
+
+        # Checkpoint metadata berkala agar benar-benar resumable bila runtime Colab putus
+        if checkpoint_every > 0 and newly_processed % checkpoint_every == 0:
+            pd.DataFrame(list(existing_meta.values())).to_csv(meta_csv, index=False, encoding="utf-8")
 
     meta_df = pd.DataFrame(records)
     meta_df.to_csv(meta_csv, index=False, encoding="utf-8")

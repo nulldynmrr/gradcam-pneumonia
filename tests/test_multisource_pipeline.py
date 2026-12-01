@@ -18,7 +18,7 @@ from PIL import Image
 from exploratory.shortcut_audit import run_shortcut_audit_probes
 from scripts.make_synthetic_data import generate_synthetic_mirror
 from src.data.dedup import compute_dhash64, compute_phash64, hamming_distance64, run_deduplication
-from src.data.manifest import build_multisource_manifest
+from src.data.manifest import build_multisource_manifest, ensure_harmonized_images_for_split
 from src.data.rsna_loader import parse_rsna_metadata_tables, standardize_dicom_array
 from src.data.split import (
     patientwise_stratified_split,
@@ -28,7 +28,7 @@ from src.data.split import (
 from src.paths import get_repo_root, load_config
 from src.segmentation.cache import PreprocessCacheConfig, run_full_lung_mask_cache
 from src.segmentation.lung_mask import compute_lr_lung_balance
-from src.segmentation.qc import summarize_full_r_paru
+from src.segmentation.qc import build_failed_qc_table, summarize_full_r_paru
 
 
 class _DummyFrozenUNet(nn.Module):
@@ -224,9 +224,125 @@ def test_end_to_end_multisource_synthetic_pipeline_and_shortcut_audit(tmp_path: 
 
     r_sum = summarize_full_r_paru(meta_df)
     assert set(r_sum["per_source_class_df"]["source"].unique()) == {"kermany", "rsna"}
+    assert set(r_sum["delta_r_paru_by_source"].keys()) == {"kermany", "rsna"}
+    assert "triggers_acr_norm_any_source" in r_sum
 
     audit_res = run_shortcut_audit_probes(meta_df, processed_dir, seed=42)
     assert len(audit_res["summary_df"]) == 4
+
+
+def test_ensure_harmonized_images_for_split_and_resumable_checkpoint(tmp_path: Path) -> None:
+    cfg = load_config()
+    generate_synthetic_mirror(tmp_path, n_patients_per_class=4, seed=13)
+
+    kermany_root = tmp_path / "data" / "raw" / "kermany" / "chest_xray"
+    rsna_root = tmp_path / "data" / "raw" / "rsna"
+    harm_first = tmp_path / "harm_first"
+    manifest_df, _ = build_multisource_manifest(
+        kermany_root=kermany_root,
+        rsna_root=rsna_root,
+        harmonized_dir=harm_first,
+        convert_to_png=True,
+    )
+    split_df = manifest_df.groupby("source", group_keys=False).head(3).copy()
+    split_df["split"] = ["train", "val", "test", "train", "val", "test"]
+
+    # Uji ensure_harmonized_images_for_split ke direktori kosong baru (simulasi runtime Colab baru)
+    harm_fresh = tmp_path / "colab_work_harmonized"
+    out_dir = ensure_harmonized_images_for_split(
+        split_df=split_df,
+        kermany_root=kermany_root,
+        rsna_root=rsna_root,
+        harmonized_dir=harm_fresh,
+        num_workers=2,
+        show_progress=False,
+    )
+    assert out_dir == harm_fresh
+    for rel in split_df["rel_path"]:
+        png_path = harm_fresh / str(rel)
+        assert png_path.exists(), f"PNG hilang: {png_path}"
+        with Image.open(png_path) as im:
+            assert im.mode == "L"
+
+    # Uji checkpoint berkala (checkpoint_every=2) & kemampuan resume pada run_full_lung_mask_cache
+    split_csv = tmp_path / "split_small.csv"
+    split_df.to_csv(split_csv, index=False)
+    processed_dir = tmp_path / "processed_resume"
+    cache_cfg = PreprocessCacheConfig.from_yaml_cfg(cfg)
+
+    class _CountingDummyUNet(_DummyFrozenUNet):
+        def __init__(self) -> None:
+            super().__init__()
+            self.is_hybridgnet = True
+            self.calls = 0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.calls += 1
+            return super().forward(x)
+
+    model = _CountingDummyUNet().eval()
+    partial_df = run_full_lung_mask_cache(
+        unet_model=model,
+        split_csv_path=split_csv,
+        kermany_root=harm_fresh,
+        processed_dir=processed_dir,
+        cache_cfg=cache_cfg,
+        device=torch.device("cpu"),
+        verify_split_checksum=False,
+        max_samples=3,
+        show_progress=False,
+        checkpoint_every=2,
+    )
+    assert len(partial_df) == 3
+    assert model.calls == 3
+    assert (processed_dir / "lung_mask_metadata.csv").exists()
+
+    # Resume seluruh 6 sampel: hanya 3 sampel baru yang boleh menjalankan forward()
+    full_df = run_full_lung_mask_cache(
+        unet_model=model,
+        split_csv_path=split_csv,
+        kermany_root=harm_fresh,
+        processed_dir=processed_dir,
+        cache_cfg=cache_cfg,
+        device=torch.device("cpu"),
+        verify_split_checksum=False,
+        max_samples=None,
+        show_progress=False,
+        checkpoint_every=2,
+    )
+    assert len(full_df) == 6
+    assert model.calls == 6
+
+
+def test_per_source_delta_r_paru_and_multisource_failed_qc_table() -> None:
+    # Skenario: gabungan ~0.0, tetapi Kermany (+0.08) dan RSNA (-0.08) masing-masing melewati ambang 0.05
+    meta_df = pd.DataFrame([
+        {"image_id": "k_n", "source": "kermany", "split": "test", "label": "Normal", "r_paru_224": 0.42, "extreme_failure": False, "lr_ratio": 0.90, "lr_imbalance_flag": False},
+        {"image_id": "k_p", "source": "kermany", "split": "test", "label": "Pneumonia", "r_paru_224": 0.34, "extreme_failure": False, "lr_ratio": 0.20, "lr_imbalance_flag": True},
+        {"image_id": "r_n", "source": "rsna", "split": "test", "label": "Normal", "r_paru_224": 0.32, "extreme_failure": False, "lr_ratio": 0.88, "lr_imbalance_flag": False},
+        {"image_id": "r_p", "source": "rsna", "split": "test", "label": "Pneumonia", "r_paru_224": 0.40, "extreme_failure": False, "lr_ratio": 0.85, "lr_imbalance_flag": False},
+        {"image_id": "r_ext", "source": "rsna", "split": "train", "label": "Pneumonia", "r_paru_224": 0.02, "extreme_failure": True, "lr_ratio": 0.15, "lr_imbalance_flag": True},
+    ])
+
+    r_sum = summarize_full_r_paru(meta_df, r_paru_diff_thr=0.05, lr_balance_min_ratio=0.30)
+    assert r_sum["triggers_acr_norm_test"] is False
+    assert r_sum["delta_r_paru_by_source"]["kermany"]["triggers_acr_norm_test"] is True
+    assert r_sum["delta_r_paru_by_source"]["rsna"]["triggers_acr_norm_test"] is True
+    assert r_sum["triggers_acr_norm_any_source"] is True
+
+    failed_df = build_failed_qc_table(
+        rsua_details_df=pd.DataFrame(),
+        kermany_meta_df=meta_df,
+        r_paru_extreme_thr=0.05,
+        lr_balance_min_ratio=0.30,
+    )
+    assert len(failed_df) == 2
+    by_id = failed_df.set_index("sample_id")
+    assert by_id.loc["k_p", "dataset"] == "Kermany"
+    assert "r_LR=" in by_id.loc["k_p", "alasan_gagal"]
+    assert by_id.loc["r_ext", "dataset"] == "RSNA"
+    assert "r_paru_224=" in by_id.loc["r_ext", "alasan_gagal"]
+    assert "r_LR=" in by_id.loc["r_ext", "alasan_gagal"]
 
 
 def test_hybridgnet_pure_pytorch_architecture_and_dispatch() -> None:

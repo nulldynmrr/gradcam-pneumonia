@@ -86,7 +86,7 @@ def plot_rsua_metrics_distribution(
         ax.grid(axis="y", linestyle="--", alpha=0.4)
         ax.legend(loc="lower right", fontsize=8)
 
-    fig.suptitle("Quality Control U-Net Beku pada Dataset RSUA (n=85: 32 Normal, 53 Pneumonia)", fontsize=11, fontweight="bold")
+    fig.suptitle("Quality Control HybridGNet Beku pada Dataset RSUA (n=85: 32 Normal, 53 Pneumonia)", fontsize=11, fontweight="bold")
     return _finalize_fig(fig, save_path, show=show)
 
 
@@ -145,7 +145,7 @@ def plot_rsua_overlay_grid(
             )
             ax.axis("off")
 
-    fig.suptitle("QC Visual RSUA — Kontur Cyan: GT Radiolog | Kontur Hijau: Prediksi U-Net Beku", fontsize=11, fontweight="bold")
+    fig.suptitle("QC Visual RSUA — Kontur Cyan: GT Radiolog | Kontur Hijau: Prediksi HybridGNet Beku", fontsize=11, fontweight="bold")
     return _finalize_fig(fig, save_path, show=show)
 
 
@@ -159,7 +159,7 @@ def plot_r_paru_histogram(
     """Histogram distribusi rasio luas paru (r_paru_224) per kelas beserta ambang kegagalan ekstrem."""
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), dpi=150)
 
-    subsets = [("Seluruh Dataset Kermany (Pasca-Dedup)", metadata_df)]
+    subsets = [("Seluruh Dataset Gabungan (Kermany + RSNA)", metadata_df)]
     if "split" in metadata_df.columns and (metadata_df["split"] == "test").any():
         subsets.append(("Himpunan Uji (D_test)", metadata_df[metadata_df["split"] == "test"]))
     else:
@@ -266,7 +266,7 @@ def plot_kermany_overlay_grid(
             )
             ax.axis("off")
 
-    fig.suptitle("QC Visual Kermany (Cache I_224 + Kontur Hijau M_224)", fontsize=11, fontweight="bold")
+    fig.suptitle("QC Visual Data Uji (Cache I_224 + Kontur Hijau M_224 HybridGNet)", fontsize=11, fontweight="bold")
     return _finalize_fig(fig, save_path, show=show)
 
 

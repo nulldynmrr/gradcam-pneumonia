@@ -76,13 +76,10 @@ def run_overlay_export(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if unet_model is None:
-        weights_path = paths["unet_frozen"] / "weights.pth"
-        if not weights_path.exists():
-            raise FileNotFoundError(
-                f"Bobot U-Net tidak ditemukan di: {weights_path}. "
-                "Jalankan: python scripts/download_unet_weights.py"
-            )
-        unet_model = load_frozen_unet(weights_path, device=device)
+        from src.segmentation.hybridgnet import download_hybridgnet_weights, load_frozen_hybridgnet
+
+        weights_path = download_hybridgnet_weights(paths["hybridgnet_frozen"], force_download=False)
+        unet_model = load_frozen_hybridgnet(weights_path, device=device)
 
     split_csv = paths["interim"] / "split_patientwise.csv"
     if not split_csv.exists():
