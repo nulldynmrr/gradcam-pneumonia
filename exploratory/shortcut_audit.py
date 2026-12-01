@@ -10,6 +10,7 @@ Dua pemeriksaan ringan untuk mengaudit integritas dataset gabungan (Kermany + RS
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Tuple
 
@@ -20,6 +21,25 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+from tqdm.auto import tqdm
+
+
+def _array_to_feature_vec(arr: np.ndarray, downsample_hw: Tuple[int, int] = (32, 32)) -> np.ndarray:
+    """Konversi citra 2D [0, 1] menjadi vektor fitur ringkas (downsample 32x32 + statistik tepi)."""
+    h_ds, w_ds = downsample_hw
+    im_ds = Image.fromarray(np.clip(arr * 255.0, 0, 255).astype(np.uint8)).resize(
+        (w_ds, h_ds), Image.Resampling.BILINEAR
+    )
+    vec = np.asarray(im_ds, dtype=np.float32).ravel() / 255.0
+    # Tambah statistik tepi (4 sudut & border) untuk menangkap confounder bingkai
+    border_vals = np.concatenate(
+        [arr[:16, :].ravel(), arr[-16:, :].ravel(), arr[:, :16].ravel(), arr[:, -16:].ravel()]
+    )
+    extra = np.array(
+        [float(arr.mean()), float(arr.std()), float(border_vals.mean()), float(border_vals.std())],
+        dtype=np.float32,
+    )
+    return np.concatenate([vec, extra])
 
 
 def _extract_compact_features(
@@ -30,7 +50,6 @@ def _extract_compact_features(
 ) -> np.ndarray:
     """Ekstrak fitur ringkas (downsample 32x32 + statistik tepi) dari cache I_224 & M_224."""
     feats = []
-    h_ds, w_ds = downsample_hw
     for _, row in meta_df.iterrows():
         i224 = np.load(processed_dir / row["image_224_path"]).astype(np.float32)
         if mode == "outside_lung":
@@ -38,16 +57,55 @@ def _extract_compact_features(
             arr = i224 * (1.0 - m224)
         else:
             arr = i224
-
-        im_ds = Image.fromarray(np.clip(arr * 255.0, 0, 255).astype(np.uint8)).resize(
-            (w_ds, h_ds), Image.Resampling.BILINEAR
-        )
-        vec = np.asarray(im_ds, dtype=np.float32).ravel() / 255.0
-        # Tambah statistik tepi (4 sudut & border) untuk menangkap confounder bingkai
-        border_vals = np.concatenate([arr[:16, :].ravel(), arr[-16:, :].ravel(), arr[:, :16].ravel(), arr[:, -16:].ravel()])
-        extra = np.array([float(arr.mean()), float(arr.std()), float(border_vals.mean()), float(border_vals.std())], dtype=np.float32)
-        feats.append(np.concatenate([vec, extra]))
+        feats.append(_array_to_feature_vec(arr, downsample_hw=downsample_hw))
     return np.vstack(feats)
+
+
+def _extract_both_feature_sets_parallel(
+    meta_df: pd.DataFrame,
+    processed_dir: Path,
+    need_full: bool = True,
+    downsample_hw: Tuple[int, int] = (32, 32),
+    num_workers: int = 16,
+    show_progress: bool = True,
+    desc: str = "Ekstrak fitur audit",
+) -> Tuple[np.ndarray | None, np.ndarray]:
+    """Baca I_224 & M_224 sekali jalan secara paralel (jauh lebih cepat di Google Drive FUSE)."""
+    pairs = [
+        (processed_dir / str(row["image_224_path"]), processed_dir / str(row["mask_224_path"]))
+        for _, row in meta_df.iterrows()
+    ]
+
+    def _load_one(pair: Tuple[Path, Path]) -> Tuple[np.ndarray | None, np.ndarray]:
+        img_p, mask_p = pair
+        i224 = np.load(img_p).astype(np.float32)
+        m224 = np.load(mask_p).astype(np.float32)
+        full_vec = _array_to_feature_vec(i224, downsample_hw=downsample_hw) if need_full else None
+        out_vec = _array_to_feature_vec(i224 * (1.0 - m224), downsample_hw=downsample_hw)
+        return full_vec, out_vec
+
+    full_list = []
+    out_list = []
+    if num_workers > 1 and len(pairs) > 16:
+        with ThreadPoolExecutor(max_workers=num_workers) as pool:
+            it = pool.map(_load_one, pairs)
+            if show_progress:
+                it = tqdm(it, total=len(pairs), desc=desc)
+            for fv, ov in it:
+                if need_full:
+                    full_list.append(fv)
+                out_list.append(ov)
+    else:
+        it = tqdm(pairs, total=len(pairs), desc=desc) if show_progress else pairs
+        for pair in it:
+            fv, ov = _load_one(pair)
+            if need_full:
+                full_list.append(fv)
+            out_list.append(ov)
+
+    X_full = np.vstack(full_list) if need_full else None
+    X_out = np.vstack(out_list)
+    return X_full, X_out
 
 
 def _fit_eval_binary_probe(
@@ -80,6 +138,8 @@ def run_shortcut_audit_probes(
     processed_dir: Path,
     seed: int = 42,
     max_train_samples: int | None = 3000,
+    num_workers: int = 16,
+    show_progress: bool = True,
 ) -> Dict[str, Any]:
     """Jalankan Probe 1 (Tebak Sumber) dan Probe 2 (Area di Luar Paru) pada data cache."""
     df = meta_df.copy()
@@ -91,11 +151,29 @@ def run_shortcut_audit_probes(
     if max_train_samples is not None and len(train_df) > max_train_samples:
         train_df = train_df.sample(n=max_train_samples, random_state=seed).reset_index(drop=True)
 
-    # Probe 1: Tebak Sumber (hanya bila >= 2 sumber tersedia)
     unique_sources = sorted(df["source"].unique().tolist())
-    if len(unique_sources) >= 2:
-        X_tr_full = _extract_compact_features(train_df, processed_dir, mode="full")
-        X_te_full = _extract_compact_features(test_df, processed_dir, mode="full")
+    need_full = len(unique_sources) >= 2
+
+    # Satu kali baca paralel I_224 & M_224 untuk menghemat I/O Google Drive & menghindari timeout Colab
+    X_tr_full, X_tr_out = _extract_both_feature_sets_parallel(
+        train_df,
+        processed_dir,
+        need_full=need_full,
+        num_workers=num_workers,
+        show_progress=show_progress,
+        desc=f"Ekstrak fitur train ({len(train_df)} citra)",
+    )
+    X_te_full, X_te_out = _extract_both_feature_sets_parallel(
+        test_df,
+        processed_dir,
+        need_full=need_full,
+        num_workers=num_workers,
+        show_progress=show_progress,
+        desc=f"Ekstrak fitur test ({len(test_df)} citra)",
+    )
+
+    # Probe 1: Tebak Sumber (hanya bila >= 2 sumber tersedia)
+    if need_full and X_tr_full is not None and X_te_full is not None:
         y_tr_src = (train_df["source"] == unique_sources[1]).astype(int).to_numpy()
         y_te_src = (test_df["source"] == unique_sources[1]).astype(int).to_numpy()
         probe1_res = _fit_eval_binary_probe(X_tr_full, y_tr_src, X_te_full, y_te_src, seed=seed)
@@ -104,8 +182,6 @@ def run_shortcut_audit_probes(
         probe1_res = {"skipped": True, "reason": "Hanya satu sumber dataset tersedia", "auc_roc": float("nan"), "accuracy": float("nan")}
 
     # Probe 2: Prediksi Kelas hanya dari piksel DI LUAR PARU I * (1 - M)
-    X_tr_out = _extract_compact_features(train_df, processed_dir, mode="outside_lung")
-    X_te_out = _extract_compact_features(test_df, processed_dir, mode="outside_lung")
     y_tr_cls = train_df["label_id"].astype(int).to_numpy()
     y_te_cls = test_df["label_id"].astype(int).to_numpy()
     probe2_overall = _fit_eval_binary_probe(X_tr_out, y_tr_cls, X_te_out, y_te_cls, seed=seed)
