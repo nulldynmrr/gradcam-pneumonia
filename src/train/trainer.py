@@ -203,6 +203,18 @@ def train_single_run(
         if ckpt.get("early_stopping_state") is not None:
             early_stopper.load_state_dict(ckpt["early_stopping_state"])
 
+        # Geser seed RNG & DataLoader secara deterministik saat resume agar epoch lanjutan
+        # tidak mengulang urutan batch & augmentasi acak dari epoch awal yang sudah dilalui.
+        if start_epoch > 1:
+            from src.data.dataset import _make_worker_init_fn
+
+            resume_seed = int(seed) + 10007 * int(start_epoch)
+            set_global_seed(resume_seed, deterministic=train_cfg.deterministic)
+            if getattr(train_loader, "generator", None) is not None:
+                train_loader.generator.manual_seed(resume_seed)
+            if getattr(train_loader, "worker_init_fn", None) is not None:
+                train_loader.worker_init_fn = _make_worker_init_fn(resume_seed)
+
     t_run_start = time.perf_counter()
     has_nan_loss = any(
         (not math.isfinite(float(r["train_loss"]))) or (not math.isfinite(float(r["val_loss"])))

@@ -158,9 +158,11 @@ def test_resume_training_and_cpu_determinism(tmp_path: Path) -> None:
     # Hapus summary agar simulasi resume dari last.pt berjalan ke epoch 2
     (logs_dir / "run_summary_fusion_4ch_seed42.json").unlink()
     m_res = create_model("fusion_4ch", pretrained=False)
+    res_loader = make_dataloader(tr_ds, batch_size=3, shuffle=True, num_workers=0, seed=42)
+    initial_gen_seed = res_loader.generator.initial_seed()
     s2 = train_single_run(
         model=m_res,
-        train_loader=make_dataloader(tr_ds, batch_size=3, shuffle=True, num_workers=0, seed=42),
+        train_loader=res_loader,
         val_loader=make_dataloader(va_ds, batch_size=3, shuffle=False, num_workers=0, seed=42),
         scheme="fusion_4ch",
         seed=42,
@@ -173,3 +175,6 @@ def test_resume_training_and_cpu_determinism(tmp_path: Path) -> None:
     )
     assert s2["epochs_trained"] == 2
     assert s2["status"] == "COMPLETED"
+    # Saat resume (start_epoch=2), generator seed wajib bergeser dari seed awal (42)
+    assert res_loader.generator.initial_seed() == 42 + 10007 * 2
+    assert res_loader.generator.initial_seed() != initial_gen_seed
