@@ -156,13 +156,17 @@ def stage_processed_cache_to_local(
     src_processed_dir: Path,
     dst_local_dir: Path,
     meta_df: Optional[pd.DataFrame] = None,
-    num_workers: int = 24,
+    num_workers: int = 6,
     show_progress: bool = True,
+    max_retries: int = 3,
 ) -> Path:
-    """Salin cache `I_224`, `M_224`, dan `lung_mask_metadata.csv` ke SSD lokal secara paralel & resumable.
+    """Salin cache `I_224`, `M_224`, dan `lung_mask_metadata.csv` ke SSD lokal secara aman & resumable.
 
-    Menghilangkan bottleneck Google Drive FUSE saat melatih 15 model EfficientNet-B0 di Colab GPU.
+    Menggunakan konkurensi moderat (`num_workers=6`) + retry otomatis agar tidak memicu
+    throttling/disconnect Google Drive FUSE saat menyalin ribuan berkas kecil di Colab.
     """
+    import time
+
     src_dir = Path(src_processed_dir)
     dst_dir = Path(dst_local_dir)
     (dst_dir / "images_224").mkdir(parents=True, exist_ok=True)
@@ -171,7 +175,7 @@ def stage_processed_cache_to_local(
     src_meta = src_dir / "lung_mask_metadata.csv"
     dst_meta = dst_dir / "lung_mask_metadata.csv"
     if src_meta.exists() and not dst_meta.exists():
-        shutil.copy2(src_meta, dst_meta)
+        shutil.copyfile(src_meta, dst_meta)
 
     if meta_df is None:
         if not src_meta.exists():
@@ -189,8 +193,18 @@ def stage_processed_cache_to_local(
 
     def _copy_one(rel_path: str) -> None:
         dst_p = dst_dir / rel_path
-        if not dst_p.exists():
-            shutil.copy2(src_dir / rel_path, dst_p)
+        if dst_p.exists():
+            return
+        src_p = src_dir / rel_path
+        last_err: Optional[Exception] = None
+        for attempt in range(max(1, int(max_retries))):
+            try:
+                shutil.copyfile(src_p, dst_p)
+                return
+            except OSError as exc:
+                last_err = exc
+                time.sleep(0.5 * (attempt + 1))
+        raise RuntimeError(f"Gagal menyalin {src_p} setelah {max_retries} percobaan: {last_err}")
 
     with ThreadPoolExecutor(max_workers=max(1, int(num_workers))) as pool:
         it = pool.map(_copy_one, rel_files)

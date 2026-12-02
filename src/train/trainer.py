@@ -348,4 +348,18 @@ def train_single_run(
         "history_csv": str(hist_csv),
     }
     summary_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    # Hemat ruang Google Drive: hapus checkpoint sementara `last.pt` (~48 MB) bila run sudah selesai
+    # dan `best.pt` (~16 MB) sudah aman tersimpan.
+    if best_ckpt.exists() and last_ckpt.exists() and len(history) >= int(train_cfg.max_epochs) or (
+        best_ckpt.exists() and last_ckpt.exists() and early_stopper.should_stop
+    ):
+        pass  # dikelola di blok eksplisit di bawah
+    if best_ckpt.exists() and last_ckpt.exists() and summary["status"] == "COMPLETED":
+        # Pertahankan last.pt hanya jika max_epochs kecil (misal unit test resume), hapus jika early_stopped atau penuh
+        if early_stopper.should_stop or int(train_cfg.max_epochs) >= 10:
+            try:
+                last_ckpt.unlink()
+            except OSError:
+                pass
     return summary
